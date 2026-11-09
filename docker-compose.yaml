@@ -1,0 +1,64 @@
+version: '3.8'
+ 
+services:
+  # Infrastructure: MQTT Message Broker
+  MQTT:
+    image: eclipse-mosquitto:latest
+    container_name: MQTT
+    restart: always
+    network_mode: host
+    ports:
+      - "1883:1883"
+ 
+  # Task 1: Data Ingestion & Publishing Service
+  data_collector:
+    build: ./data_collector
+    container_name: data_collector
+    restart: on-failure
+    network_mode: host
+    depends_on:
+      - MQTT
+ 
+  # Task 2: Real-time YOLOv8 Vehicle Detection
+  vehicle_detection:
+    build: ./vehicle_detection
+    container_name: vehicle_detection
+    restart: on-failure
+    network_mode: host
+    depends_on:
+      - MQTT
+ 
+  # Task 3: Prophet Time-Series Predictor
+  prediction:
+    build: ./prediction
+    container_name: prediction
+    network_mode: host
+    volumes:
+      - ./prediction/output:/app/output
+    depends_on:
+      - MQTT
+ 
+  # Task 4: Quantized TFLite Edge Classifier
+  classification:
+    build: ./classification
+    container_name: classification
+    restart: on-failure
+    network_mode: host
+    volumes:
+      - ./classification/output:/app/output
+    command: sh -c "python train_and_convert.py && python -u classifier.py"
+    depends_on:
+      - MQTT
+ 
+  # Task 5: Decision Engine & Web Dashboard
+  decision_module:
+    build: ./decision_module
+    container_name: decision_module
+    restart: on-failure
+    network_mode: host
+    ports:
+      - "5000:5000"
+    volumes:
+      - ./decision_module/alerts_log:/app/alerts_log
+    depends_on:
+      - MQTT

@@ -1,0 +1,4 @@
+pandas>=2.0.0
+prophet>=1.1.4
+matplotlib>=3.7.0
+paho-mqtt<2.0.0
