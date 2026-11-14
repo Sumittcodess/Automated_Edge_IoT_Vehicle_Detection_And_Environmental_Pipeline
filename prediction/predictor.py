@@ -84,15 +84,18 @@ def on_connect(c, userdata, flags, rc):
 def on_message(c, userdata, msg):
     try:
         data = json.loads(msg.payload.decode("utf-8"))
-        records.append({"timestamp": int(data["timestamp"]), "value": float(data["value"])})
+        ts = int(data["timestamp"])
+        val = float(data["value"])
  
-        count = len(records)
-        if count % 1000 == 0 or count == TARGET_COUNT:
-            print(f"[Task 3 Ingestion] Progress: {count}/{TARGET_COUNT} points", flush=True)
- 
-        if count >= TARGET_COUNT:
-            client.unsubscribe("pm25/raw")
-            execute_pipeline()
+        # Maintain unique records by timestamp
+        if not any(d["timestamp"] == ts for d in records):
+            records.append({"timestamp": ts, "value": val})
+            count = len(records)
+            if count % 1000 == 0 or count == TARGET_COUNT:
+                print(f"[Task 3 Ingestion] Progress: {count}/{TARGET_COUNT} unique points", flush=True)
+            if count >= TARGET_COUNT:
+                client.unsubscribe("pm25/raw")
+                execute_pipeline()
     except Exception as e:
         print(f"[Task 3] Ingestion error: {e}", flush=True)
  

@@ -1,125 +1,165 @@
 import os
-import urllib.request
-import pandas as pd
-import numpy as np
-import tensorflow as tf
-from sklearn.model_selection import train_test_split
-from sklearn.metrics import classification_report, confusion_matrix
-import matplotlib.pyplot as plt
+import json
+import requests
+from datetime import datetime
+from flask import Flask, render_template_string, Response
+import paho.mqtt.client as mqtt
  
-DATA_URL = "https://raw.githubusercontent.com/ncl-iot-team/CSC8112/main/data/PM2.5_labelled_data.csv"
-CSV_FILE = "PM2.5_labelled_data.csv"
-OUTPUT_DIR = "output"
-os.makedirs(OUTPUT_DIR, exist_ok=True)
+MQTT_BROKER = os.getenv("MQTT_BROKER", "127.0.0.1")
+MQTT_PORT = int(os.getenv("MQTT_PORT", 1883))
+DASHBOARD_URL = os.getenv("DASHBOARD_URL", "http://dashboard.cloud.ncl.ac.uk:8000/api/records")
  
-# 1. Download labelled dataset if not present
-if not os.path.exists(CSV_FILE):
-    print("[Task 4] Downloading labeled air quality dataset...", flush=True)
-    urllib.request.urlretrieve(DATA_URL, CSV_FILE)
+app = Flask(__name__)
+os.makedirs("alerts_log", exist_ok=True)
  
-df = pd.read_csv(CSV_FILE)
-print(f"[Task 4] Dataset loaded. Shape: {df.shape}, Columns: {list(df.columns)}", flush=True)
+latest_state = {
+    "vehicle_count": 0,
+    "pm25_value": 0.0,
+    "timestamp_raw": None,
+    "air_quality": "Unknown",
+    "last_updated": "Never",
+    "alert_triggered": False,
+    "alert_message": "All conditions normal."
+}  # <-- Fixed syntax error
  
-# Trim column names
-df.columns = df.columns.str.strip()
+latest_frame = None
  
-# Identify target and feature columns
-label_col = None
-val_col = None
+def push_to_cloud_dashboard(v_count, frame_bytes, pm_val, pm_ts, air_qual):
+    if frame_bytes is None or pm_ts is None:
+        return
+    try:
+        # Convert ms to Unix seconds as specified
+        ts_seconds = int(pm_ts / 1000) if pm_ts > 10_000_000_000 else int(pm_ts)
+        files = {
+            "image": ("frame.jpg", frame_bytes, "image/jpeg")
+        }
+        data = {
+            "timestamp": str(ts_seconds),
+            "value": str(pm_val),
+            "predicted_quality": str(air_qual),
+            "vehicle_count": str(v_count)
+        }
+        res = requests.post(DASHBOARD_URL, data=data, files=files, timeout=4)
+        print(f"[Task 5 Cloud Push] Sent to Dashboard | Status: {res.status_code}", flush=True)
+    except Exception as e:
+        print(f"[Task 5 Cloud Push] Error pushing to cloud dashboard: {e}", flush=True)
  
-for col in df.columns:
-    # Check if column contains string representations of classes
-    sample_vals = df[col].astype(str).str.strip().str.lower().unique()
-    if any(k in sample_vals for k in ["green", "yellow", "red"]):
-        label_col = col
-    elif pd.api.types.is_numeric_dtype(df[col]):
-        val_col = col
+def evaluate_decision():
+    global latest_state, latest_frame
+    v_count = latest_state["vehicle_count"]
+    aq = latest_state["air_quality"]
+    val = latest_state["pm25_value"]
+    ts = latest_state["timestamp_raw"]
  
-# Fallback column detection
-if label_col is None:
-    label_col = df.columns[-1]
-if val_col is None:
-    val_col = df.columns[0]
+    # Coursework condition: vehicle count > 5
+    if v_count > 5:
+        latest_state["alert_triggered"] = True
+        log_entry = f"[{datetime.now().isoformat()}] ALERT TRIGGERED: Vehicles={v_count}, PM2.5_Class={aq}, Value={val}\n"
+        with open("alerts_log/decision_alerts.log", "a") as f:
+            f.write(log_entry)
+        print(f"[Task 5 Decision Engine] {log_entry.strip()}", flush=True)
+        # Post to University Cloud Dashboard
+        push_to_cloud_dashboard(v_count, latest_frame, val, ts, aq)
+    else:
+        latest_state["alert_triggered"] = False
  
-print(f"[Task 4] Using feature column: '{val_col}', target column: '{label_col}'", flush=True)
+def on_connect(client, userdata, flags, rc):
+    print(f"[Task 5] Connected to MQTT broker (rc={rc}). Subscribing...", flush=True)
+    client.subscribe([
+        ("camera/annotated", 0),
+        ("camera/vehicle_count", 0),
+        ("pm25/raw", 0),
+        ("air_quality/classified", 0)
+    ])
  
-# Clean and normalize labels
-y_series = df[label_col].astype(str).str.strip().str.lower()
-mapping = {
-    "green": 0, "0": 0, 0: 0,
-    "yellow": 1, "1": 1, 1: 1,
-    "red": 2, "2": 2, 2: 2
-}
+def on_message(client, userdata, msg):
+    global latest_frame, latest_state
+    try:
+        if msg.topic == "camera/annotated":
+            latest_frame = msg.payload
+        elif msg.topic == "camera/vehicle_count":
+            latest_state["vehicle_count"] = int(msg.payload.decode("utf-8"))
+            evaluate_decision()
+        elif msg.topic == "pm25/raw":
+            data = json.loads(msg.payload.decode("utf-8"))
+            latest_state["pm25_value"] = float(data.get("value", 0.0))
+            latest_state["timestamp_raw"] = data.get("timestamp")
+            latest_state["last_updated"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        elif msg.topic == "air_quality/classified":
+            data = json.loads(msg.payload.decode("utf-8"))
+            latest_state["air_quality"] = data.get("predicted_quality", "Unknown")
+            if "value" in data:
+                latest_state["pm25_value"] = float(data["value"])
+            if "timestamp" in data:
+                latest_state["timestamp_raw"] = data["timestamp"]
+    except Exception as e:
+        print(f"[Task 5] Telemetry error: {e}", flush=True)
  
-valid_mask = y_series.isin(["green", "yellow", "red", "0", "1", "2"])
-if not valid_mask.any():
-    # If the column was purely integer/float
-    y_raw = df[label_col].values
-    y = np.clip(y_raw.astype(int), 0, 2)
-    X = df[[val_col]].values.astype(np.float32)
-else:
-    df_clean = df[valid_mask].copy()
-    y = df_clean[label_col].astype(str).str.strip().str.lower().map(mapping).values.astype(np.int32)
-    X = df_clean[[val_col]].values.astype(np.float32)
+HTML_PAGE = """
+<!DOCTYPE html>
+<html>
+<head>
+<title>Smart City IoT Edge Dashboard</title>
+<meta http-equiv="refresh" content="3">
+<style>
+        body { font-family: sans-serif; background: #0f172a; color: #f8fafc; padding: 24px; }
+        .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 24px; max-width: 1000px; margin: 0 auto; }
+        .card { background: #1e293b; padding: 20px; border-radius: 8px; }
+        .stat-val { font-size: 2rem; font-weight: bold; margin-top: 8px; }
+        .alert { background: #dc2626; color: white; padding: 12px; border-radius: 6px; margin-bottom: 20px; }
+        .normal { background: #15803d; color: white; padding: 12px; border-radius: 6px; margin-bottom: 20px; }
+        .stream-img { width: 100%; border-radius: 6px; }
+</style>
+</head>
+<body>
+<div style="max-width: 1000px; margin: 0 auto;">
+<h2>IoT Environmental & Traffic Edge Monitoring</h2>
+        {% if alert_triggered %}
+<div class="alert">⚠️ ALERT: High Traffic Congestion (Vehicles > 5)</div>
+        {% else %}
+<div class="normal">✅ Normal Operations</div>
+        {% endif %}
+</div>
+<div class="grid">
+<div class="card">
+<h3>Annotated Camera Stream</h3>
+<img class="stream-img" src="/video_feed" alt="Awaiting camera/annotated frames..." />
+</div>
+<div class="card">
+<h3>Telemetry</h3>
+<p>Vehicles: <span class="stat-val">{{ vehicle_count }}</span></p>
+<p>PM2.5: <span class="stat-val">{{ pm25_value }} µg/m³</span></p>
+<p>Air Quality: <span class="stat-val">{{ air_quality }}</span></p>
+<small>Updated: {{ last_updated }}</small>
+</div>
+</div>
+</body>
+</html>
+"""
  
-print(f"[Task 4] Total training samples: {len(X)}", flush=True)
+@app.route("/")
+def index():
+    return render_template_string(HTML_PAGE, **latest_state)
  
-X_train, X_test, y_train, y_test = train_test_split(
-    X, y, test_size=0.2, random_state=42, stratify=y
-)
+def generate_frames():
+    global latest_frame
+    while True:
+        if latest_frame is not None:
+            yield (b'--frame\r\n'
+                   b'Content-Type: image/jpeg\r\n\r\n' + latest_frame + b'\r\n')
  
-# 2. Build Feedforward Neural Network
-model = tf.keras.Sequential([
-    tf.keras.layers.Input(shape=(1,)),
-    tf.keras.layers.Dense(32, activation="relu"),
-    tf.keras.layers.Dense(16, activation="relu"),
-    tf.keras.layers.Dense(3, activation="softmax")
-])
+@app.route("/video_feed")
+def video_feed():
+    if latest_frame is None:
+        return "Waiting for frames...", 503
+    return Response(generate_frames(), mimetype='multipart/x-mixed-replace; boundary=frame')
  
-model.compile(
-    optimizer="adam",
-    loss="sparse_categorical_crossentropy",
-    metrics=["accuracy"]
-)
- 
-print("[Task 4] Training Keras Neural Network...", flush=True)
-model.fit(X_train, y_train, epochs=25, batch_size=32, validation_split=0.1, verbose=1)
- 
-# 3. Model Evaluation
-y_pred_probs = model.predict(X_test)
-y_pred = np.argmax(y_pred_probs, axis=1)
- 
-print("\n--- MODEL PERFORMANCE ---", flush=True)
-print(classification_report(y_test, y_pred, target_names=["Green", "Yellow", "Red"], zero_division=0), flush=True)
-print("Confusion Matrix:\n", confusion_matrix(y_test, y_pred), flush=True)
- 
-# Save original Keras model
-keras_model_path = "saved_model_keras.keras"
-model.save(keras_model_path)
- 
-# 4. Quantize to TensorFlow Lite
-converter = tf.lite.TFLiteConverter.from_keras_model(model)
-converter.optimizations = [tf.lite.Optimize.DEFAULT]
-tflite_quant_model = converter.convert()
- 
-TFLITE_MODEL_FILE = "air_quality_model.tflite"
-with open(TFLITE_MODEL_FILE, "wb") as f:
-    f.write(tflite_quant_model)
- 
-# 5. Model Size Comparison Graph
-keras_size_kb = os.path.getsize(keras_model_path) / 1024.0
-tflite_size_kb = os.path.getsize(TFLITE_MODEL_FILE) / 1024.0
-print(f"\n[Compression] Keras: {keras_size_kb:.2f} KB | TFLite: {tflite_size_kb:.2f} KB", flush=True)
- 
-plt.figure(figsize=(6, 4))
-bars = plt.bar(["Original (Keras)", "Quantized (TFLite)"], [keras_size_kb, tflite_size_kb], color=["#3498db", "#2ecc71"])
-plt.ylabel("Model Size (KB)")
-plt.title("Model Size Comparison: Original vs Quantized TFLite")
-for bar in bars:
-    yval = bar.get_height()
-    plt.text(bar.get_x() + bar.get_width()/2.0, yval + 1, f"{yval:.1f} KB", ha='center', va='bottom', fontweight='bold')
-plt.tight_layout()
-plt.savefig(os.path.join(OUTPUT_DIR, "model_size_comparison.png"))
-plt.close()
+if __name__ == "__main__":
+    mqtt_client = mqtt.Client(client_id="task5_decision_dashboard")
+    mqtt_client.on_connect = on_connect
+    mqtt_client.on_message = on_message
+    mqtt_client.connect(MQTT_BROKER, MQTT_PORT, 60)
+    mqtt_client.loop_start()
+    app.run(host="0.0.0.0", port=5000, debug=False)
  
 print(f"[Task 4] Training complete. Saved as {TFLITE_MODEL_FILE}", flush=True)

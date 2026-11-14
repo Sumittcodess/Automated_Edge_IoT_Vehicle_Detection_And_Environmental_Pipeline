@@ -1,100 +1,70 @@
 import os
 import json
-import base64
+import requests
 from datetime import datetime
 from flask import Flask, render_template_string, Response
 import paho.mqtt.client as mqtt
  
 MQTT_BROKER = os.getenv("MQTT_BROKER", "127.0.0.1")
 MQTT_PORT = int(os.getenv("MQTT_PORT", 1883))
+DASHBOARD_URL = os.getenv("DASHBOARD_URL", "http://dashboard.cloud.ncl.ac.uk:8000/api/records")
  
 app = Flask(__name__)
+os.makedirs("alerts_log", exist_ok=True)
  
-# State tracking
 latest_state = {
     "vehicle_count": 0,
     "pm25_value": 0.0,
+    "timestamp_raw": None,
     "air_quality": "Unknown",
     "last_updated": "Never",
     "alert_triggered": False,
     "alert_message": "All conditions normal."
-}
+}  # <-- Fixed syntax error
  
 latest_frame = None
  
-HTML_PAGE = """
-<!DOCTYPE html>
-<html>
-<head>
-<title>Smart City IoT Edge Dashboard</title>
-<meta http-equiv="refresh" content="3">
-<style>
-        body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; background: #0f172a; color: #f8fafc; padding: 24px; }
-        .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 24px; max-width: 1100px; margin: 0 auto; }
-        .card { background: #1e293b; padding: 20px; border-radius: 10px; box-shadow: 0 4px 6px -1px rgba(0,0,0,0.3); }
-        .stat-val { font-size: 2.2rem; font-weight: bold; margin-top: 8px; }
-        .alert { background: #dc2626; color: white; padding: 14px; border-radius: 8px; font-weight: bold; margin-bottom: 20px; text-align: center; }
-        .normal { background: #15803d; color: white; padding: 14px; border-radius: 8px; font-weight: bold; margin-bottom: 20px; text-align: center; }
-        .stream-img { width: 100%; border-radius: 8px; border: 2px solid #334155; }
-        .tag-Green { color: #4ade80; }
-        .tag-Yellow { color: #facc15; }
-        .tag-Red { color: #f87171; }
-</style>
-</head>
-<body>
-<div style="max-width: 1100px; margin: 0 auto;">
-<h2>IoT Environmental & Traffic Monitoring Edge Station</h2>
-        {% if alert_triggered %}
-<div class="alert">⚠️ ALERT: High Congestion & Poor Air Quality Detected! (Vehicles > 5 & Air Quality Red)</div>
-        {% else %}
-<div class="normal">✓ Normal Operations - Air Quality & Traffic within Acceptable Thresholds</div>
-        {% endif %}
-</div>
- 
-    <div class="grid">
-<div class="card">
-<h3>Live YOLOv8 Annotated Stream</h3>
-<img class="stream-img" src="/video_feed" alt="Awaiting frames from camera/annotated..." />
-</div>
-<div class="card">
-<h3>Telemetry & Analytics</h3>
-<div style="margin-bottom: 20px;">
-<div>Active Vehicle Count (YOLOv8):</div>
-<div class="stat-val">{{ vehicle_count }}</div>
-</div>
-<div style="margin-bottom: 20px;">
-<div>Latest PM2.5 Concentration:</div>
-<div class="stat-val">{{ pm25_value }} µg/m³</div>
-</div>
-<div style="margin-bottom: 20px;">
-<div>Quantized TFLite Classification:</div>
-<div class="stat-val tag-{{ air_quality }}">{{ air_quality }}</div>
-</div>
-<div style="font-size: 0.85rem; color: #94a3b8; margin-top: 24px;">
-                Last Updated: {{ last_updated }}
-</div>
-</div>
-</div>
-</body>
-</html>
-"""
+def push_to_cloud_dashboard(v_count, frame_bytes, pm_val, pm_ts, air_qual):
+    if frame_bytes is None or pm_ts is None:
+        return
+    try:
+        # Convert ms to Unix seconds as specified
+        ts_seconds = int(pm_ts / 1000) if pm_ts > 10_000_000_000 else int(pm_ts)
+        files = {
+            "image": ("frame.jpg", frame_bytes, "image/jpeg")
+        }
+        data = {
+            "timestamp": str(ts_seconds),
+            "value": str(pm_val),
+            "predicted_quality": str(air_qual),
+            "vehicle_count": str(v_count)
+        }
+        res = requests.post(DASHBOARD_URL, data=data, files=files, timeout=4)
+        print(f"[Task 5 Cloud Push] Sent to Dashboard | Status: {res.status_code}", flush=True)
+    except Exception as e:
+        print(f"[Task 5 Cloud Push] Error pushing to cloud dashboard: {e}", flush=True)
  
 def evaluate_decision():
-    global latest_state
+    global latest_state, latest_frame
     v_count = latest_state["vehicle_count"]
     aq = latest_state["air_quality"]
-    # Decision rule: High traffic density and severe air pollution
-    if v_count > 5 and aq == "Red":
+    val = latest_state["pm25_value"]
+    ts = latest_state["timestamp_raw"]
+ 
+    # Coursework condition: vehicle count > 5
+    if v_count > 5:
         latest_state["alert_triggered"] = True
-        log_entry = f"[{datetime.now().isoformat()}] ALERT TRIGGERED: Vehicles={v_count}, PM2.5_Class={aq}\n"
+        log_entry = f"[{datetime.now().isoformat()}] ALERT TRIGGERED: Vehicles={v_count}, PM2.5_Class={aq}, Value={val}\n"
         with open("alerts_log/decision_alerts.log", "a") as f:
             f.write(log_entry)
         print(f"[Task 5 Decision Engine] {log_entry.strip()}", flush=True)
+        # Post to University Cloud Dashboard
+        push_to_cloud_dashboard(v_count, latest_frame, val, ts, aq)
     else:
         latest_state["alert_triggered"] = False
  
 def on_connect(client, userdata, flags, rc):
-    print(f"[Task 5] Connected to MQTT broker (rc={rc}). Subscribing to telemetry topics...", flush=True)
+    print(f"[Task 5] Connected to MQTT broker (rc={rc}). Subscribing...", flush=True)
     client.subscribe([
         ("camera/annotated", 0),
         ("camera/vehicle_count", 0),
@@ -113,13 +83,59 @@ def on_message(client, userdata, msg):
         elif msg.topic == "pm25/raw":
             data = json.loads(msg.payload.decode("utf-8"))
             latest_state["pm25_value"] = float(data.get("value", 0.0))
+            latest_state["timestamp_raw"] = data.get("timestamp")
             latest_state["last_updated"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         elif msg.topic == "air_quality/classified":
             data = json.loads(msg.payload.decode("utf-8"))
             latest_state["air_quality"] = data.get("predicted_quality", "Unknown")
-            evaluate_decision()
+            if "value" in data:
+                latest_state["pm25_value"] = float(data["value"])
+            if "timestamp" in data:
+                latest_state["timestamp_raw"] = data["timestamp"]
     except Exception as e:
         print(f"[Task 5] Telemetry error: {e}", flush=True)
+ 
+HTML_PAGE = """
+<!DOCTYPE html>
+<html>
+<head>
+<title>Smart City IoT Edge Dashboard</title>
+<meta http-equiv="refresh" content="3">
+<style>
+        body { font-family: sans-serif; background: #0f172a; color: #f8fafc; padding: 24px; }
+        .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 24px; max-width: 1000px; margin: 0 auto; }
+        .card { background: #1e293b; padding: 20px; border-radius: 8px; }
+        .stat-val { font-size: 2rem; font-weight: bold; margin-top: 8px; }
+        .alert { background: #dc2626; color: white; padding: 12px; border-radius: 6px; margin-bottom: 20px; }
+        .normal { background: #15803d; color: white; padding: 12px; border-radius: 6px; margin-bottom: 20px; }
+        .stream-img { width: 100%; border-radius: 6px; }
+</style>
+</head>
+<body>
+<div style="max-width: 1000px; margin: 0 auto;">
+<h2>IoT Environmental & Traffic Edge Monitoring</h2>
+        {% if alert_triggered %}
+<div class="alert">⚠️ ALERT: High Traffic Congestion (Vehicles > 5)</div>
+        {% else %}
+<div class="normal">✅ Normal Operations</div>
+        {% endif %}
+</div>
+<div class="grid">
+<div class="card">
+<h3>Annotated Camera Stream</h3>
+<img class="stream-img" src="/video_feed" alt="Awaiting camera/annotated frames..." />
+</div>
+<div class="card">
+<h3>Telemetry</h3>
+<p>Vehicles: <span class="stat-val">{{ vehicle_count }}</span></p>
+<p>PM2.5: <span class="stat-val">{{ pm25_value }} µg/m³</span></p>
+<p>Air Quality: <span class="stat-val">{{ air_quality }}</span></p>
+<small>Updated: {{ last_updated }}</small>
+</div>
+</div>
+</body>
+</html>
+"""
  
 @app.route("/")
 def index():
@@ -144,6 +160,4 @@ if __name__ == "__main__":
     mqtt_client.on_message = on_message
     mqtt_client.connect(MQTT_BROKER, MQTT_PORT, 60)
     mqtt_client.loop_start()
- 
-    print("[Task 5] Dashboard server starting on http://0.0.0.0:5000...", flush=True)
     app.run(host="0.0.0.0", port=5000, debug=False)
