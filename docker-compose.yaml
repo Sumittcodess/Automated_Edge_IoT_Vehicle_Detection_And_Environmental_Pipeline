@@ -51,13 +51,12 @@ services:
       - MQTT
  
   # Task 5: Decision Engine & Web Dashboard
+  # Task 5: Decision Engine
   decision_module:
     build: ./decision_module
     container_name: decision_module
     restart: on-failure
     network_mode: host
-    ports:
-      - "5000:5000"
     volumes:
       - ./decision_module/alerts_log:/app/alerts_log
     depends_on:
